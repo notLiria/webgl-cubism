@@ -2,7 +2,8 @@
  * CubismWeb — a miniature Live2D Cubism-style runtime for WebGL2.
  * Plain script, no modules. Exposes the global `CubismWeb`.
  * Implements SPEC.md v1: ArtMesh drawables with per-vertex keyform blending,
- * warp (bilinear grid) + rotation deformers, draw-order rendering with
+ * warp (cached-coordinate Catmull-Rom grid) + rotation deformers,
+ * draw-order rendering with
  * normal alpha blending, and a Cubism-physics-style pendulum helper.
  *
  * TEXTURE / UV CONVENTION (chosen once, used consistently):
@@ -149,6 +150,63 @@
     return [x, y];
   }
 
+  // Catmull-Rom spline weights for the segment between control points
+  // P1..P2 of a 4-point neighbourhood (P0..P3), parameter u in [0,1].
+  // Tensor products of these weights give a C1-continuous warp surface
+  // (Cubism-style), unlike the C0 bilinear patch it replaces.
+  function crWeights(u) {
+    var u2 = u * u, u3 = u2 * u;
+    return [
+      -0.5 * u3 + u2 - 0.5 * u,
+       1.5 * u3 - 2.5 * u2 + 1,
+      -1.5 * u3 + 2.0 * u2 + 0.5 * u,
+       0.5 * u3 - 0.5 * u2
+    ];
+  }
+
+  // Fetch keyformed control point (i, j) of a warp grid into out[oi..oi+1],
+  // for ANY integer (i, j): indices outside the grid are LINEARLY EXTENDED
+  // from the two nearest in-range points (separably along x, then y).
+  // This matters twice over:
+  //  - With plain index clamping the border ring duplicates edge points,
+  //    which breaks the spline's exact reproduction of the (uniform) rest
+  //    grid by up to ~19px at border cells; linear extension keeps
+  //    rest-pose reproduction exact everywhere.
+  //  - Several meshes extend beyond their warp grid (hair past the grid's
+  //    top/bottom edges); their spline surface must continue smoothly
+  //    past the border instead of snapping onto it. Linear extension of
+  //    the keyformed grid is bounded and C1-consistent — unlike the old
+  //    per-frame inverse-solve extrapolation it cannot blow up.
+  function ctrlPoint(pts, stride, cols, rows, i, j, out, oi) {
+    // Value at column ii of a real row jj (0 <= jj <= rows), x-extended.
+    function rowPoint(ii, jj) {
+      var base = jj * stride * 2;
+      if (ii >= 0 && ii <= cols) {
+        var k = base + ii * 2;
+        return [pts[k], pts[k + 1]];
+      }
+      if (ii < 0) {
+        var a = base, b = base + 2;
+        return [pts[a] + ii * (pts[b] - pts[a]), pts[a + 1] + ii * (pts[b + 1] - pts[a + 1])];
+      }
+      var c0 = base + cols * 2, c1 = base + (cols - 1) * 2, d = ii - cols;
+      return [pts[c0] + d * (pts[c0] - pts[c1]), pts[c0 + 1] + d * (pts[c0 + 1] - pts[c1 + 1])];
+    }
+    if (j >= 0 && j <= rows) {
+      var p = rowPoint(i, j);
+      out[oi] = p[0];
+      out[oi + 1] = p[1];
+    } else if (j < 0) {
+      var p0 = rowPoint(i, 0), p1 = rowPoint(i, 1);
+      out[oi] = p0[0] + j * (p1[0] - p0[0]);
+      out[oi + 1] = p0[1] + j * (p1[1] - p0[1]);
+    } else {
+      var q0 = rowPoint(i, rows), q1 = rowPoint(i, rows - 1), dj = j - rows;
+      out[oi] = q0[0] + dj * (q0[0] - q1[0]);
+      out[oi + 1] = q0[1] + dj * (q0[1] - q1[1]);
+    }
+  }
+
   // Build a runtime warp deformer from its json definition.
   function buildWarp(json) {
     var cols = json.grid[0], rows = json.grid[1];
@@ -163,10 +221,20 @@
       rest: rest,
       keyforms: parseOffsetKeyforms(json.keyforms, count),
       _points: new Float32Array(rest), // keyformed control points, per frame
-      // Map one model-space point through the warp. Returns [x, y].
-      apply: function (px, py) {
-        var rest = this.rest, pts = this._points;
-        var best = null, bestScore = Infinity, bestUV = null;
+      _patch: new Float32Array(32),    // 4x4 control-point scratch (evaluate)
+
+      // LOAD-TIME ONLY: continuous grid coordinates [gx, gy] of a
+      // model-space point against the REST grid (cell index = floor,
+      // local fraction s/t in [0, 1]). Uses the inverse-bilinear solve
+      // once, when the rest grid is well-behaved. Points INSIDE the grid
+      // get gx in [0, cols], gy in [0, rows]; points outside keep their
+      // extended coordinates from the nearest cell's solve (several
+      // meshes reach past the grid borders, and their coordinates must
+      // survive if the rest pose is to reproduce exactly) — a ±4-cell
+      // clamp is kept purely as a numerical safety net.
+      gridCoords: function (px, py) {
+        var rest = this.rest;
+        var bestC = 0, bestR = 0, bestU = 0.5, bestV = 0.5, bestScore = Infinity;
         for (var r = 0; r < this.rows; r++) {
           for (var c = 0; c < this.cols; c++) {
             var i00 = r * (this.cols + 1) + c;
@@ -184,16 +252,65 @@
             var score = su * su + sv * sv;
             if (score < bestScore) {
               bestScore = score;
-              best = [i00, i10, i01, i11];
-              bestUV = uv;
-              if (score === 0) {
-                return bilinear(pts, i00, i10, i01, i11, uv[0], uv[1]);
-              }
+              bestC = c; bestR = r; bestU = uv[0]; bestV = uv[1];
             }
           }
         }
-        // Outside every cell: extrapolate from the closest cell.
-        return bilinear(pts, best[0], best[1], best[2], best[3], bestUV[0], bestUV[1]);
+        var gx = bestC + bestU;
+        var gy = bestR + bestV;
+        return [clamp(gx, -4, this.cols + 4), clamp(gy, -4, this.rows + 4)];
+      },
+
+      // LOAD-TIME ONLY: inverse Jacobian of the REST grid's bilinear map
+      // at grid coords (gx, gy), as [j00, j01, j10, j11] mapping a
+      // model-space offset (dx, dy) to a grid-space offset
+      // (ds = j00*dx + j01*dy, dt = j10*dx + j11*dy). Lets the runtime
+      // carry a vertex's keyform offset through the warp with a few
+      // multiplies — no per-frame inversion anywhere.
+      invJacobian: function (gx, gy) {
+        var rest = this.rest, stride = this.cols + 1;
+        var c = clamp(Math.floor(gx), 0, this.cols - 1);
+        var r = clamp(Math.floor(gy), 0, this.rows - 1);
+        var s = gx - c, t = gy - r;
+        var i00 = r * stride + c, i10 = i00 + 1, i01 = i00 + stride, i11 = i01 + 1;
+        // Bilinear derivatives: ex = dP/ds, ey = dP/dt.
+        var exx = (1 - t) * (rest[i10 * 2] - rest[i00 * 2]) + t * (rest[i11 * 2] - rest[i01 * 2]);
+        var exy = (1 - t) * (rest[i10 * 2 + 1] - rest[i00 * 2 + 1]) + t * (rest[i11 * 2 + 1] - rest[i01 * 2 + 1]);
+        var eyx = (1 - s) * (rest[i01 * 2] - rest[i00 * 2]) + s * (rest[i11 * 2] - rest[i10 * 2]);
+        var eyy = (1 - s) * (rest[i01 * 2 + 1] - rest[i00 * 2 + 1]) + s * (rest[i11 * 2 + 1] - rest[i10 * 2 + 1]);
+        var det = exx * eyy - exy * eyx;
+        if (Math.abs(det) < 1e-9) return [0, 0, 0, 0]; // degenerate cell: drop offsets
+        return [eyy / det, -eyx / det, -exy / det, exx / det];
+      },
+
+      // RUNTIME: evaluate the warp at continuous grid coords (gx, gy) by
+      // tensor-product Catmull-Rom interpolation over the KEYFORMED
+      // control points (with the grid linearly extended past its borders
+      // by ctrlPoint, for mesh parts that live outside the grid).
+      // C1-continuous across cell borders, no inversion anywhere, and
+      // the extension is linear in the keyformed points, so it stays
+      // bounded at any parameter value.
+      evaluate: function (gx, gy) {
+        var cols = this.cols, rows = this.rows, stride = cols + 1;
+        var pts = this._points, patch = this._patch;
+        var cx = Math.floor(gx);
+        var cy = Math.floor(gy);
+        var wx = crWeights(gx - cx), wy = crWeights(gy - cy);
+        for (var j = 0; j < 4; j++) {
+          for (var i = 0; i < 4; i++) {
+            ctrlPoint(pts, stride, cols, rows, cx - 1 + i, cy - 1 + j, patch, (j * 4 + i) * 2);
+          }
+        }
+        var x = 0, y = 0;
+        for (var jj = 0; jj < 4; jj++) {
+          for (var ii = 0; ii < 4; ii++) {
+            var w = wx[ii] * wy[jj];
+            var k = (jj * 4 + ii) * 2;
+            x += w * patch[k];
+            y += w * patch[k + 1];
+          }
+        }
+        return [x, y];
       }
     };
   }
@@ -377,13 +494,49 @@
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
       gl.bindVertexArray(null);
 
+      var chain = resolveChain(dj.parentDeformer);
+
+      // Precompute per-vertex warp coordinates ONCE, against each warp
+      // deformer's REST grid: [gx, gy, j00, j01, j10, j11] per vertex
+      // (continuous grid coords + inverse Jacobian of the rest map).
+      //
+      // Chained warps: the cache for every warp in the chain is computed
+      // from the drawable's REST positions. That is valid for warp #2+
+      // because a warp's evaluation at rest is the identity map (the
+      // Catmull-Rom surface through the rest control points reproduces
+      // model space), so the space ENTERING each warp at rest is exactly
+      // the drawable's rest space. At runtime the only extra input is
+      // the vertex's deviation from rest (its keyform offset, plus any
+      // earlier deformers' effect), which the cached inverse Jacobian
+      // converts into grid space — first-order accurate, and exact at
+      // rest. No inverse solve ever runs per frame.
+      var warpCaches = [];
+      for (var ci = 0; ci < chain.length; ci++) {
+        var wdef = chain[ci];
+        if (wdef.type !== 'warp') continue;
+        var cache = new Float32Array(vertCount * 6);
+        for (var vi = 0; vi < vertCount; vi++) {
+          var gc = wdef.gridCoords(rest[vi * 2], rest[vi * 2 + 1]);
+          var ij = wdef.invJacobian(gc[0], gc[1]);
+          var o = vi * 6;
+          cache[o] = gc[0];
+          cache[o + 1] = gc[1];
+          cache[o + 2] = ij[0];
+          cache[o + 3] = ij[1];
+          cache[o + 4] = ij[2];
+          cache[o + 5] = ij[3];
+        }
+        warpCaches.push(cache);
+      }
+
       return {
         id: dj.id,
         drawOrder: dj.drawOrder || 0,
         vertCount: vertCount,
         rest: rest,
         keyforms: parseOffsetKeyforms(dj.keyforms, vertCount),
-        chain: resolveChain(dj.parentDeformer),
+        chain: chain,
+        _warpCaches: warpCaches, // one Float32Array per warp in chain, in order
         opacity: (dj.opacity !== undefined) ? dj.opacity : 1,
         opacityParam: dj.opacityParam || null,
         vao: vao,
@@ -441,9 +594,29 @@
           if (dr.chain.length) {
             for (var vi = 0; vi < dr.vertCount; vi++) {
               var x = work[vi * 2], y = work[vi * 2 + 1];
+              var restX = dr.rest[vi * 2], restY = dr.rest[vi * 2 + 1];
+              var wcIndex = 0;
               for (var ci = 0; ci < dr.chain.length; ci++) {
-                var out = dr.chain[ci].apply(x, y);
-                x = out[0]; y = out[1];
+                var def = dr.chain[ci];
+                if (def.type === 'warp') {
+                  // Cached-coordinate Catmull-Rom warp: the vertex's
+                  // deviation from rest (keyform offsets / earlier
+                  // deformers) is converted to grid space by the cached
+                  // inverse Jacobian, added to the cached grid coords,
+                  // and the keyformed control grid is spline-evaluated.
+                  // No per-frame inversion and no C0 seams — the spline
+                  // surface is C1 across cell borders, so nothing tears.
+                  var cache = dr._warpCaches[wcIndex++];
+                  var o = vi * 6;
+                  var dx = x - restX, dy = y - restY;
+                  var gx = cache[o] + cache[o + 2] * dx + cache[o + 3] * dy;
+                  var gy = cache[o + 1] + cache[o + 4] * dx + cache[o + 5] * dy;
+                  var ev = def.evaluate(gx, gy);
+                  x = ev[0]; y = ev[1];
+                } else {
+                  var out = def.apply(x, y);
+                  x = out[0]; y = out[1];
+                }
               }
               work[vi * 2] = x;
               work[vi * 2 + 1] = y;

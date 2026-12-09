@@ -93,7 +93,22 @@ def place(sprite, atlas_xy):
 
 # sprite registry: name -> (atlas_xy, on_face_box)
 SPRITES = {}
-def register(name, sprite, atlas_xy, on_face_box):
+def feather_alpha(sprite, erode_px=2, blur=2.5):
+    """Soften a margin sprite's alpha so its patch edge blends into the art
+    beneath instead of showing a hard rectangle: erode the mask a couple of
+    px, then Gaussian-blur the alpha. RGB, size and placement are untouched,
+    so sprite boxes/UVs stay identical."""
+    a = np.array(sprite)
+    alpha = a[:, :, 3]
+    if erode_px > 0:
+        kern = np.ones((2 * erode_px + 1, 2 * erode_px + 1), np.uint8)
+        alpha = cv2.erode(alpha, kern)
+    a[:, :, 3] = cv2.GaussianBlur(alpha, (0, 0), blur)
+    return Image.fromarray(a)
+
+def register(name, sprite, atlas_xy, on_face_box, feather=(2, 2.5)):
+    if feather:
+        sprite = feather_alpha(sprite, *feather)
     place(sprite, atlas_xy)
     SPRITES[name] = (atlas_xy, sprite.size, on_face_box)
 
@@ -136,14 +151,21 @@ def mouth_sprite(box=(462, 350, 542, 394)):
     out = crop.convert('RGBA')
     out.putalpha(Image.fromarray(alpha.astype(np.uint8)))
     return out
-register('mouth', mouth_sprite(), (1020, 404), (462, 350, 542, 394))
+# The mouth line is a thin stroke (~5px), so it gets a gentler feather:
+# a full 2px erosion would nearly erase it.
+register('mouth', mouth_sprite(), (1020, 404), (462, 350, 542, 394), feather=(1, 2.0))
 
-# Bangs: full fringe region, polygon alpha mask
-BANGS_BOX = (300, 70, 705, 310)
+# Bangs: full fringe region, polygon alpha mask. The sprite polygon's TOP
+# edge is extended up 30px past the fringe outline (hidden overlap, Cubism
+# style: parts are drawn bigger than visible). The bottom edge is NOT
+# extended -- it would cover the eyes. FRINGE_POLY itself is unchanged so
+# the forehead inpaint band in the figure texture is unaffected.
+BANGS_BOX = (300, 40, 705, 310)
+BANGS_POLY = [(x, y - 30 if y <= 90 else y) for (x, y) in FRINGE_POLY]
 def bangs_sprite():
     crop = orig.crop(BANGS_BOX).convert('RGBA')
     m = Image.new('L', crop.size, 0)
-    poly = [(x - BANGS_BOX[0], y - BANGS_BOX[1]) for (x, y) in FRINGE_POLY]
+    poly = [(x - BANGS_BOX[0], y - BANGS_BOX[1]) for (x, y) in BANGS_POLY]
     ImageDraw.Draw(m).polygon(poly, fill=255)
     crop.putalpha(m.filter(ImageFilter.GaussianBlur(1.5)))
     return crop
@@ -207,23 +229,38 @@ def kf(positions, fn, keys):
 # ----------------------------------------------------------------------------
 # 4. Region polygons (from the art, model space)
 # ----------------------------------------------------------------------------
-HAIRBACK_POLY = [(292, 105), (708, 105), (728, 330), (722, 1000),
+# Overlap design (Cubism authoring practice): every region polygon below is
+# the VISIBLE outline plus a hidden skirt extending under its neighbours, so
+# differential deformer movement cannot open a background gap at a shared
+# edge. Extensions sample the same figure texture (uv == position) and are
+# covered at rest by the drawable that draws after them:
+#   HairBack top +40 up behind the head (covered by Body/HeadBase)
+#   Body collar/upper-chest edge +~35 up under Neck/HeadBase/SideHair
+#   Neck +40 up into the head, +40 down into the torso
+#   HeadBase bottom edge (all verts y>=400) +50 down under the dress collar
+#   SideHair top ends +40 up under head/bangs, inner edges +18 toward face --
+#   EXCEPT in the eye band (y ~250..350), where the inner edge is notched
+#   back to the eye's outer corner: the lock draws AFTER the eyes, and at
+#   strong turns its extension otherwise slides over the far eye and hides
+#   it. HeadBase (drawn before the eyes) still covers the notched area, so
+#   no background gap opens.
+HAIRBACK_POLY = [(292, 65), (708, 65), (728, 330), (722, 1000),
                  (282, 1000), (276, 330)]
-BODY_POLY = [(458, 398), (398, 456), (338, 490), (262, 512), (228, 556),
+BODY_POLY = [(458, 363), (398, 424), (338, 470), (262, 512), (228, 556),
              (212, 748), (204, 1000), (806, 1000), (796, 748), (782, 556),
-             (748, 512), (664, 490), (602, 456), (542, 398)]
-NECK_POLY = [(460, 390), (542, 390), (550, 452), (452, 452)]
+             (748, 512), (664, 470), (602, 424), (542, 363)]
+NECK_POLY = [(460, 350), (542, 350), (550, 492), (452, 492)]
 HEAD_POLY = [(500, 72), (560, 76), (640, 58), (705, 66), (752, 100),
              (768, 168), (862, 206), (768, 230), (750, 272), (706, 264),
-             (700, 340), (694, 430), (676, 520), (664, 560), (636, 470),
-             (620, 440), (575, 428), (500, 436), (425, 428), (380, 440),
-             (364, 470), (336, 560), (324, 520), (306, 430), (300, 340),
+             (700, 340), (694, 480), (676, 570), (664, 610), (636, 520),
+             (620, 490), (575, 478), (500, 486), (425, 478), (380, 490),
+             (364, 520), (336, 610), (324, 570), (306, 480), (300, 340),
              (294, 264), (250, 272), (232, 230), (138, 206), (232, 168),
              (248, 100), (295, 66), (360, 58), (440, 76)]
-SIDEHAIR_L_POLY = [(352, 295), (428, 300), (430, 420), (415, 560),
-                   (395, 628), (368, 620), (355, 480), (348, 380)]
-SIDEHAIR_R_POLY = [(570, 300), (650, 298), (655, 400), (648, 540),
-                   (628, 665), (598, 655), (580, 520), (568, 400)]
+SIDEHAIR_L_POLY = [(352, 255), (386, 252), (384, 348), (448, 420),
+                   (433, 560), (395, 628), (368, 620), (355, 480), (348, 380)]
+SIDEHAIR_R_POLY = [(614, 252), (650, 258), (655, 400), (648, 540),
+                   (628, 665), (598, 655), (562, 520), (550, 400), (616, 348)]
 
 HEAD_CHAIN = ["HeadWarp", "NeckRotation"]
 
@@ -231,22 +268,45 @@ def feature_angle_kf(positions):
     """Features plane shifts a bit more than the head warp on ParamAngleX."""
     return kf(positions, lambda x, y, k: (k * 8 - k * (x - 500) * 0.05, 0.0), (-1, 0, 1))
 
+def eye_angle_kf(positions, cx, side):
+    """ParamAngleX for the eye assembly (white / iris / lid share it, so the
+    three stay registered while the eye deforms).
+
+    On top of the shared feature-plane shift, the FAR eye is foreshortened
+    like a real Cubism eye ArtMesh: squashed toward its own centre to ~55%
+    width at |AngleX| = 1 and slid ~8px toward the face centre; the NEAR
+    eye stretches slightly (~110% width) and slides ~3px outward. At
+    AngleX = +1 the RIGHT eye is far, at -1 the LEFT eye is far; keyforms
+    are stored per key value, so the -1 key is the mirror of the +1 key."""
+    def fn(x, y, k):
+        if k == 0:
+            return (0.0, 0.0)
+        base = k * 8 - k * (x - 500) * 0.05
+        if (k > 0) == (side == 'R'):       # this eye is the far one
+            s = (cx - x) * 0.45 + (-8.0 if side == 'R' else 8.0)
+        else:                              # near eye
+            s = (x - cx) * 0.10 + (-3.0 if side == 'L' else 3.0)
+        return (base + s * abs(k), 0.0)
+    return kf(positions, fn, (-1, 0, 1))
+
 drawables = []
-def add_region(id_, order, chain, bbox, cell, polygon, keyforms=None):
+def add_region(id_, order, chain, bbox, cell, polygon, keyform_fn=None):
     positions, indices = grid_mesh_region(bbox, cell, polygon)
     d = {"id": id_, "drawOrder": order, "parentDeformer": chain,
          "positions": positions,
          "uvs": [[p[0], p[1]] for p in positions],
          "indices": indices, "opacity": 1}
-    if keyforms:
-        d["keyforms"] = keyforms
+    if keyform_fn:
+        d["keyforms"] = keyform_fn(positions)
     drawables.append(d)
     return d
 
-def add_sprite(id_, order, sprite_name, extra_keyforms=None, opacity_param=None):
+def add_sprite(id_, order, sprite_name, extra_keyforms=None, opacity_param=None,
+               angle_kf_fn=None):
     (axy, size, box) = SPRITES[sprite_name]
     positions, uvs, indices = grid_mesh_sprite(box, axy, size)
-    kfs = {"ParamAngleX": feature_angle_kf(positions)}
+    kfs = {"ParamAngleX": angle_kf_fn(positions) if angle_kf_fn
+           else feature_angle_kf(positions)}
     if extra_keyforms:
         kfs.update(extra_keyforms)
     d = {"id": id_, "drawOrder": order, "parentDeformer": HEAD_CHAIN,
@@ -258,38 +318,36 @@ def add_sprite(id_, order, sprite_name, extra_keyforms=None, opacity_param=None)
     return d
 
 # HairBack + Body (BodyWarp)
-add_region("HairBack", 5, ["BodyWarp"], (276, 100, 728, 1000), 44, HAIRBACK_POLY)
+add_region("HairBack", 5, ["BodyWarp"], (276, 60, 728, 1000), 44, HAIRBACK_POLY)
 def breath_fn(x, y, k):
     if k == 0:
         return (0.0, 0.0)
     fy = max(0.0, 1 - abs(y - 560) / 170)
     fx = max(0.0, 1 - abs(x - 500) / 230)
     return (0.0, -4.0 * fy * fx)
-add_region("Body", 10, ["BodyWarp"], (204, 395, 806, 1000), 46, BODY_POLY,
-           keyforms={"ParamBreath": kf(
-               grid_mesh_region((204, 395, 806, 1000), 46, BODY_POLY)[0],
-               breath_fn, (0, 1))})
-# NOTE: Body keyforms above are generated against a re-derived identical grid;
-# positions are deterministic so vertex order matches.
+add_region("Body", 10, ["BodyWarp"], (204, 360, 806, 1000), 46, BODY_POLY,
+           keyform_fn=lambda pos: {"ParamBreath": kf(pos, breath_fn, (0, 1))})
 
 # Neck (NeckRotation only)
-add_region("Neck", 15, ["NeckRotation"], (452, 390, 550, 452), 22, NECK_POLY)
+add_region("Neck", 15, ["NeckRotation"], (452, 350, 550, 492), 22, NECK_POLY)
 
 # HeadBase (HeadWarp + NeckRotation)
 add_region("HeadBase", 20, HEAD_CHAIN, (138, 55, 862, 615), 34, HEAD_POLY)
 
 # Eyes / iris / lids / mouth
-add_sprite("EyeWhiteL", 22, 'eyeL')
-add_sprite("EyeWhiteR", 22, 'eyeR')
+add_sprite("EyeWhiteL", 22, 'eyeL',
+           angle_kf_fn=lambda pos: eye_angle_kf(pos, 438, 'L'))
+add_sprite("EyeWhiteR", 22, 'eyeR',
+           angle_kf_fn=lambda pos: eye_angle_kf(pos, 566, 'R'))
 def eyeball_kfs(positions):
     return {
         "ParamEyeBallX": kf(positions, lambda x, y, k: (6.0 * k, 0.0), (-1, 0, 1)),
         "ParamEyeBallY": kf(positions, lambda x, y, k: (0.0, 4.0 * k), (-1, 0, 1)),
     }
-for id_, spr in [("IrisL", 'irisL'), ("IrisR", 'irisR')]:
+for id_, spr, side in [("IrisL", 'irisL', 'L'), ("IrisR", 'irisR', 'R')]:
     (axy, size, box) = SPRITES[spr]
     positions, uvs, indices = grid_mesh_sprite(box, axy, size)
-    kfs = {"ParamAngleX": feature_angle_kf(positions)}
+    kfs = {"ParamAngleX": eye_angle_kf(positions, (box[0] + box[2]) / 2, side)}
     kfs.update(eyeball_kfs(positions))
     drawables.append({"id": id_, "drawOrder": 23, "parentDeformer": HEAD_CHAIN,
                       "positions": positions, "uvs": uvs, "indices": indices,
@@ -303,10 +361,11 @@ def lid_kfs(positions, param):
         frac = (y - y0) / max(1.0, (y1 - y0))
         return (0.0, 30.0 + 8.0 * frac)   # key 0: lid slides down over the eye
     return {param: kf(positions, fn, (0, 1))}
-for id_, spr, param in [("LidL", 'lidL', "ParamEyeLOpen"), ("LidR", 'lidR', "ParamEyeROpen")]:
+for id_, spr, param, side in [("LidL", 'lidL', "ParamEyeLOpen", 'L'),
+                              ("LidR", 'lidR', "ParamEyeROpen", 'R')]:
     (axy, size, box) = SPRITES[spr]
     positions, uvs, indices = grid_mesh_sprite(box, axy, size)
-    kfs = {"ParamAngleX": feature_angle_kf(positions)}
+    kfs = {"ParamAngleX": eye_angle_kf(positions, (box[0] + box[2]) / 2, side)}
     kfs.update(lid_kfs(positions, param))
     drawables.append({"id": id_, "drawOrder": 24, "parentDeformer": HEAD_CHAIN,
                       "positions": positions, "uvs": uvs, "indices": indices,
@@ -357,14 +416,10 @@ def sidehair_kfs(positions, param, outward_sign):
         prog = (y - y0) / max(1.0, (y1 - y0))
         return (outward_sign * 16.0 * k * prog ** 1.5, 0.0)
     return {param: kf(positions, fn, (-1, 0, 1))}
-add_region("SideHairL", 35, HEAD_CHAIN, (348, 295, 430, 630), 16, SIDEHAIR_L_POLY,
-           keyforms=sidehair_kfs(
-               grid_mesh_region((348, 295, 430, 630), 16, SIDEHAIR_L_POLY)[0],
-               "ParamHairSideL", -1))
-add_region("SideHairR", 36, HEAD_CHAIN, (568, 295, 655, 668), 16, SIDEHAIR_R_POLY,
-           keyforms=sidehair_kfs(
-               grid_mesh_region((568, 295, 655, 668), 16, SIDEHAIR_R_POLY)[0],
-               "ParamHairSideR", +1))
+add_region("SideHairL", 35, HEAD_CHAIN, (348, 255, 448, 630), 16, SIDEHAIR_L_POLY,
+           keyform_fn=lambda pos: sidehair_kfs(pos, "ParamHairSideL", -1))
+add_region("SideHairR", 36, HEAD_CHAIN, (550, 255, 655, 668), 16, SIDEHAIR_R_POLY,
+           keyform_fn=lambda pos: sidehair_kfs(pos, "ParamHairSideR", +1))
 
 drawables.sort(key=lambda d: d["drawOrder"])
 
@@ -375,22 +430,25 @@ def warp_rest(x0, y0, x1, y1, cols, rows):
     return [[round(x0 + (x1 - x0) * i / cols, 1), round(y0 + (y1 - y0) * j / rows, 1)]
             for j in range(rows + 1) for i in range(cols + 1)]
 
-head_rest = warp_rest(90, 40, 910, 540, 4, 4)
+head_rest = warp_rest(90, 40, 910, 540, 6, 6)
 def head_angle_x(x, y, k):
+    # Gentler turn than the original 4x4 rig: +14px shift (was +18), far-side
+    # compression 25% (was 35%), near-side stretch 8% (was 10%). The denser
+    # 6x6-cell grid also distributes the deformation over more control points.
     if k == 0:
         return (0.0, 0.0)
     if k > 0:
-        dx = 18 + (0.10 * (x - 500) if x >= 500 else -0.35 * (x - 500))
+        dx = 14 + (0.08 * (x - 500) if x >= 500 else -0.25 * (x - 500))
     else:
         # mirror of +1 about x=500
         mx = 1000 - x
-        dx = -(18 + (0.10 * (mx - 500) if mx >= 500 else -0.35 * (mx - 500)))
+        dx = -(14 + (0.08 * (mx - 500) if mx >= 500 else -0.25 * (mx - 500)))
     return (dx * abs(k), 0.0)
 def head_angle_y(x, y, k):
     if k == 0:
         return (0.0, 0.0)
     return (0.0, k * (4 + (540 - y) * 0.028))
-head_warp = {"id": "HeadWarp", "type": "warp", "parent": None, "grid": [4, 4],
+head_warp = {"id": "HeadWarp", "type": "warp", "parent": None, "grid": [6, 6],
              "rest": head_rest,
              "keyforms": {"ParamAngleX": kf(head_rest, head_angle_x, (-1, 0, 1)),
                           "ParamAngleY": kf(head_rest, head_angle_y, (-1, 0, 1))}}
@@ -404,10 +462,24 @@ def body_breath(x, y, k):
     if k == 0:
         return (0.0, 0.0)
     return (0.0, -1.5 * (y - 420) / 580.0)
+# ParamAngleX follow: the torso leans into a head turn so the neck junction
+# stays closed. Shift per warp row, as a fraction of the HeadWarp's 14px
+# uniform shift: top row 45%, then ~20%, ~8%, bottom row 0.
+_FOLLOW_KNOTS = [(420.0, 0.45), (613.3, 0.20), (806.7, 0.08), (1000.0, 0.0)]
+def _follow_factor(y):
+    if y <= _FOLLOW_KNOTS[0][0]:
+        return _FOLLOW_KNOTS[0][1]
+    for (y0, f0), (y1, f1) in zip(_FOLLOW_KNOTS, _FOLLOW_KNOTS[1:]):
+        if y <= y1:
+            return f0 + (f1 - f0) * (y - y0) / (y1 - y0)
+    return 0.0
+def body_follow_angle_x(x, y, k):
+    return (14.0 * _follow_factor(y) * k, 0.0)
 body_warp = {"id": "BodyWarp", "type": "warp", "parent": None, "grid": [3, 3],
              "rest": body_rest,
              "keyforms": {"ParamBodyAngleX": kf(body_rest, body_angle_x, (-1, 0, 1)),
-                          "ParamBreath": kf(body_rest, body_breath, (0, 1))}}
+                          "ParamBreath": kf(body_rest, body_breath, (0, 1)),
+                          "ParamAngleX": kf(body_rest, body_follow_angle_x, (-1, 0, 1))}}
 
 parameters = [
     {"id": "ParamAngleX", "min": -1, "max": 1, "default": 0},
