@@ -14,7 +14,7 @@
  *         uv_norm = (u / atlas.width, v / atlas.height)
  *     so uv_norm.y = 0 is the TOP of the atlas.
  *   - WebGL samples textures bottom-up, so the vertex shader flips the
- *     normalized v once:  vUv = vec2(uv_norm.x, 1.0 - uv_norm.y).
+ *     normalized v used as-is: vUv = uv_norm (image top row is at v=0).
  *   Net effect: uv (0,0) samples the atlas top-left texel. Do not flip
  *   anywhere else.
  *
@@ -248,7 +248,7 @@
     'out vec2 vUv;',
     'void main() {',
     '  gl_Position = vec4(aPos.x / 500.0 - 1.0, 1.0 - aPos.y / 500.0, 0.0, 1.0);',
-    '  vUv = vec2(aUv.x, 1.0 - aUv.y);',  // flip: texture uploaded unflipped, sampled bottom-up
+    '  vUv = aUv;',  // no flip: image top row sits at v=0, matching top-down atlas UVs
     '}'
   ].join('\n');
 
