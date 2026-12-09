@@ -261,7 +261,8 @@
     'out vec4 oColor;',
     'void main() {',
     '  vec4 c = texture(uTex, vUv);',
-    '  oColor = vec4(c.rgb, c.a * uOpacity);',
+    '  float a = c.a * uOpacity;',
+    '  oColor = vec4(c.rgb * a, a);',  // premultiplied: transparent texels contribute no colour (kills white edge halos)
     '}'
   ].join('\n');
 
@@ -470,7 +471,7 @@
         gl.bindTexture(gl.TEXTURE_2D, tex);
         gl.uniform1i(uTexLoc, 0);
         gl.enable(gl.BLEND);
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); // premultiplied alpha
         for (var i = 0; i < drawables.length; i++) {
           var dr = drawables[i];
           if (dr._opacity <= 0) continue;
