@@ -151,9 +151,12 @@ def mouth_sprite(box=(462, 350, 542, 394)):
     out = crop.convert('RGBA')
     out.putalpha(Image.fromarray(alpha.astype(np.uint8)))
     return out
-# The mouth line is a thin stroke (~5px), so it gets a gentler feather:
-# a full 2px erosion would nearly erase it.
-register('mouth', mouth_sprite(), (1020, 404), (462, 350, 542, 394), feather=(1, 2.0))
+# The mouth line is a thin stroke (~5px): ANY erosion/blur feather dissolves
+# it (verified by zoomed renders -- the smile all but vanished with even a
+# 1px erode + sigma-2.0 blur). It keeps its ORIGINAL un-eroded alpha: the
+# sprite's box is mostly transparent anyway (alpha comes from distance-to-
+# skin), so it never had the hard-rectangle problem the feathering fixed.
+register('mouth', mouth_sprite(), (1020, 404), (462, 350, 542, 394), feather=None)
 
 # Bangs: full fringe region, polygon alpha mask. The sprite polygon's TOP
 # edge is extended up 30px past the fringe outline (hidden overlap, Cubism
@@ -200,6 +203,81 @@ def grid_mesh_region(bbox, cell, polygon):
     remap = {v: i for i, v in enumerate(used)}
     positions = [[round(xs[v % (nx + 1)], 1), round(ys[v // (nx + 1)], 1)] for v in used]
     indices = [remap[v] for t in tris for v in t]
+    return positions, indices
+
+def artfit_mesh_region(polygon, contour_step=8.0, pitch=24.0):
+    """Dense art-fitted mesh for a region polygon.
+
+    The polygon-clipped regular grids used before had ~35-55px cells whose
+    edges cut across the art, so at combined AngleX+AngleZ tilts the
+    silhouette (worst: the thin horn spikes) broke into rectangular steps.
+    Here the mesh follows the art: boundary vertices are sampled along the
+    rasterized polygon contour every ~contour_step px, interior vertices
+    sit on a ~pitch grid tested against the mask eroded ~1px (so no vertex
+    lands outside the art), and the point set is Delaunay-triangulated
+    (cv2.Subdiv2D). Triangles are kept when their centroid lies inside the
+    mask dilated ~2px: the silhouette is fully covered while background
+    texel spill stays within a couple of px.
+    """
+    pmask = np.zeros((S, S), np.uint8)
+    cv2.fillPoly(pmask, [np.array(polygon, np.int32)], 255)
+
+    # --- boundary points: largest contour, resampled by arc length ---
+    contours, _ = cv2.findContours(pmask, cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_NONE)
+    cnt = max(contours, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
+    ring = np.vstack([cnt, cnt[:1]])
+    seglen = np.linalg.norm(np.diff(ring, axis=0), axis=1)
+    cum = np.concatenate([[0.0], np.cumsum(seglen)])
+    total = cum[-1]
+    bpts = []
+    for t in np.arange(0.0, total, contour_step):
+        i = min(int(np.searchsorted(cum, t, side='right')) - 1, len(seglen) - 1)
+        f = 0.0 if seglen[i] == 0 else (t - cum[i]) / seglen[i]
+        bpts.append(ring[i] + f * (ring[i + 1] - ring[i]))
+
+    # --- interior points: grid tested against the ~1px-eroded mask ---
+    eroded = cv2.erode(pmask, np.ones((3, 3), np.uint8))
+    xs = [p[0] for p in polygon]; ys = [p[1] for p in polygon]
+    gx0 = math.floor(min(xs) / pitch) * pitch + pitch * 0.5
+    gy0 = math.floor(min(ys) / pitch) * pitch + pitch * 0.5
+    ipts = []
+    y = gy0
+    while y < max(ys):
+        x = gx0
+        while x < max(xs):
+            if eroded[int(round(y)), int(round(x))] > 0:
+                ipts.append((x, y))
+            x += pitch
+        y += pitch
+
+    # --- dedupe (contour and grid points can coincide) ---
+    seen = set()
+    for p in list(bpts) + list(ipts):
+        seen.add((round(float(p[0]), 1), round(float(p[1]), 1)))
+    pts = sorted(seen)
+    index = {p: i for i, p in enumerate(pts)}
+
+    # --- Delaunay; keep triangles by centroid in the ~2px-dilated mask ---
+    subdiv = cv2.Subdiv2D((-100, -100, S + 200, S + 200))
+    for (x, y) in pts:
+        subdiv.insert((float(x), float(y)))
+    dil = cv2.dilate(pmask, np.ones((5, 5), np.uint8))
+    kept, used = [], set()
+    for t in subdiv.getTriangleList():
+        v = [(round(float(t[0]), 1), round(float(t[1]), 1)),
+             (round(float(t[2]), 1), round(float(t[3]), 1)),
+             (round(float(t[4]), 1), round(float(t[5]), 1))]
+        if any(k not in index for k in v):
+            continue            # triangle uses a virtual frame point
+        cx = sum(p[0] for p in v) / 3; cy = sum(p[1] for p in v) / 3
+        if dil[min(S - 1, max(0, int(round(cy)))),
+               min(S - 1, max(0, int(round(cx))))] > 0:
+            tri = tuple(index[k] for k in v)
+            kept.append(tri); used.update(tri)
+    remap = {old: i for i, old in enumerate(sorted(used))}
+    positions = [[round(pts[o][0], 1), round(pts[o][1], 1)] for o in sorted(used)]
+    indices = [remap[v] for tri in kept for v in tri]
     return positions, indices
 
 def grid_mesh_sprite(on_face_box, atlas_xy, size, cols=4, rows=3):
@@ -301,6 +379,18 @@ def add_region(id_, order, chain, bbox, cell, polygon, keyform_fn=None):
     drawables.append(d)
     return d
 
+def add_region_artfit(id_, order, chain, polygon, contour_step=8.0,
+                      pitch=24.0, keyform_fn=None):
+    positions, indices = artfit_mesh_region(polygon, contour_step, pitch)
+    d = {"id": id_, "drawOrder": order, "parentDeformer": chain,
+         "positions": positions,
+         "uvs": [[p[0], p[1]] for p in positions],
+         "indices": indices, "opacity": 1}
+    if keyform_fn:
+        d["keyforms"] = keyform_fn(positions)
+    drawables.append(d)
+    return d
+
 def add_sprite(id_, order, sprite_name, extra_keyforms=None, opacity_param=None,
                angle_kf_fn=None):
     (axy, size, box) = SPRITES[sprite_name]
@@ -318,7 +408,7 @@ def add_sprite(id_, order, sprite_name, extra_keyforms=None, opacity_param=None,
     return d
 
 # HairBack + Body (BodyWarp)
-add_region("HairBack", 5, ["BodyWarp"], (276, 60, 728, 1000), 44, HAIRBACK_POLY)
+add_region_artfit("HairBack", 5, ["BodyWarp"], HAIRBACK_POLY, pitch=26.0)
 def breath_fn(x, y, k):
     if k == 0:
         return (0.0, 0.0)
@@ -331,8 +421,9 @@ add_region("Body", 10, ["BodyWarp"], (204, 360, 806, 1000), 46, BODY_POLY,
 # Neck (NeckRotation only)
 add_region("Neck", 15, ["NeckRotation"], (452, 350, 550, 492), 22, NECK_POLY)
 
-# HeadBase (HeadWarp + NeckRotation)
-add_region("HeadBase", 20, HEAD_CHAIN, (138, 55, 862, 615), 34, HEAD_POLY)
+# HeadBase (HeadWarp + NeckRotation) -- dense art-fitted mesh so the horn
+# spikes and hair silhouette survive combined AngleX+AngleZ tilts.
+add_region_artfit("HeadBase", 20, HEAD_CHAIN, HEAD_POLY, pitch=24.0)
 
 # Eyes / iris / lids / mouth
 add_sprite("EyeWhiteL", 22, 'eyeL',
@@ -416,10 +507,10 @@ def sidehair_kfs(positions, param, outward_sign):
         prog = (y - y0) / max(1.0, (y1 - y0))
         return (outward_sign * 16.0 * k * prog ** 1.5, 0.0)
     return {param: kf(positions, fn, (-1, 0, 1))}
-add_region("SideHairL", 35, HEAD_CHAIN, (348, 255, 448, 630), 16, SIDEHAIR_L_POLY,
-           keyform_fn=lambda pos: sidehair_kfs(pos, "ParamHairSideL", -1))
-add_region("SideHairR", 36, HEAD_CHAIN, (550, 255, 655, 668), 16, SIDEHAIR_R_POLY,
-           keyform_fn=lambda pos: sidehair_kfs(pos, "ParamHairSideR", +1))
+add_region_artfit("SideHairL", 35, HEAD_CHAIN, SIDEHAIR_L_POLY, pitch=20.0,
+                  keyform_fn=lambda pos: sidehair_kfs(pos, "ParamHairSideL", -1))
+add_region_artfit("SideHairR", 36, HEAD_CHAIN, SIDEHAIR_R_POLY, pitch=20.0,
+                  keyform_fn=lambda pos: sidehair_kfs(pos, "ParamHairSideR", +1))
 
 drawables.sort(key=lambda d: d["drawOrder"])
 
