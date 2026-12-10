@@ -17,7 +17,6 @@
   var exprBtns = Array.prototype.slice.call(document.querySelectorAll('.expr'));
 
   function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
-  function smoothstep(v) { v = clamp(v, 0, 1); return v * v * (3 - 2 * v); }
   // Exponential damping: value approaches target with rate k per second.
   function damp(cur, target, k, dt) { return cur + (target - cur) * (1 - Math.exp(-k * dt)); }
 
@@ -250,9 +249,6 @@
     // Turn shading: ramp the far-side shade patches with the turn amount.
     model.setParam('ParamTurnShadeR', Math.pow(Math.max(0, angle.x), 1.3));
     model.setParam('ParamTurnShadeL', Math.pow(Math.max(0, -angle.x), 1.3));
-    // Turn art: crossfade to the drawn 3/4 head across the deep-turn zone.
-    model.setParam('ParamTurnArtR', smoothstep((angle.x - 0.55) / 0.4));
-    model.setParam('ParamTurnArtL', smoothstep((-angle.x - 0.55) / 0.4));
     model.setParam('ParamBreath', (Math.sin(t * 1.25) + 1) / 2);
     model.setParam('ParamBodyAngleX', clamp(Math.sin(t * 0.5) * 0.15 + angle.x * 0.3, -1, 1));
     model.setParam('ParamHairFront', hairFront);
