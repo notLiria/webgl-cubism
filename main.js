@@ -140,7 +140,7 @@
       return res.json();
     })
     .then(function (modelJson) {
-      var atlasFile = (modelJson.atlas && modelJson.atlas.file) || 'atlas.png';
+      var atlasFile = window.ATLAS_DATA_URL || (modelJson.atlas && modelJson.atlas.file) || 'atlas.png';
       return loadImage(atlasFile).then(function (atlasImage) {
         return { modelJson: modelJson, atlasImage: atlasImage };
       });
