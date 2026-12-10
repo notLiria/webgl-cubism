@@ -41,14 +41,47 @@
   var talking = false;
   var mouthOpen = 0;
 
+  // Expression presets. The first group of fields are damped model
+  // parameters (see exprCur below); eyeCap / angleYDroop / blinkScale act
+  // on the blink machine and head targets directly, as before.
   var EXPRESSIONS = {
-    happy:   { mouthForm: 0.6,  eyeCap: 1.0,  angleYDroop: 0,    blinkScale: 1.0 },
-    amused:  { mouthForm: 1.0,  eyeCap: 0.75, angleYDroop: 0,    blinkScale: 1.0 },
-    sleepy:  { mouthForm: -0.1, eyeCap: 0.35, angleYDroop: 0.15, blinkScale: 1.0 },
-    focused: { mouthForm: 0.0,  eyeCap: 1.0,  angleYDroop: 0,    blinkScale: 1.45 }
+    neutral: { mouthForm: 0.0,  eyeSmile: 0.0, cheek: 0.0,
+               browLY: 0.0,   browRY: 0.0,
+               browLAngle: 0.0, browRAngle: 0.0,
+               browLForm: 0.0,  browRForm: 0.0,
+               eyeCap: 1.0,  angleYDroop: 0.0,  blinkScale: 1.0 },
+    happy:   { mouthForm: 0.85, eyeSmile: 0.7, cheek: 0.55,
+               browLY: 0.45,  browRY: 0.45,
+               browLAngle: 0.0, browRAngle: 0.0,
+               browLForm: 0.0,  browRForm: 0.0,
+               eyeCap: 1.0,  angleYDroop: 0.0,  blinkScale: 1.0 },
+    amused:  { mouthForm: 0.9,  eyeSmile: 0.3, cheek: 0.25,
+               browLY: 0.0,   browRY: 0.0,
+               browLAngle: 0.3, browRAngle: -0.15,
+               browLForm: 0.0,  browRForm: 0.0,
+               eyeCap: 0.8,  angleYDroop: 0.0,  blinkScale: 1.0 },
+    sleepy:  { mouthForm: -0.15, eyeSmile: 0.0, cheek: 0.1,
+               browLY: -0.3,  browRY: -0.3,
+               browLAngle: 0.0, browRAngle: 0.0,
+               browLForm: 0.0,  browRForm: 0.0,
+               eyeCap: 0.35, angleYDroop: 0.15, blinkScale: 1.35 },
+    focused: { mouthForm: -0.3, eyeSmile: 0.0, cheek: 0.0,
+               browLY: -0.55, browRY: -0.55,
+               browLAngle: 0.0, browRAngle: 0.0,
+               browLForm: -0.7, browRForm: -0.7,
+               eyeCap: 0.93, angleYDroop: 0.0,  blinkScale: 1.45 }
   };
-  var expression = EXPRESSIONS.happy;
-  var mouthForm = expression.mouthForm;
+  var expression = EXPRESSIONS.neutral;   // power-on default: Neutral
+  // Damped expression channels -> model parameters of the same shape.
+  var exprCur = { mouthForm: 0, eyeSmile: 0, cheek: 0,
+                  browLY: 0, browRY: 0, browLAngle: 0, browRAngle: 0,
+                  browLForm: 0, browRForm: 0 };
+  var EXPR_CHANNELS = Object.keys(exprCur);
+  var EXPR_PARAM = { mouthForm: 'ParamMouthForm', eyeSmile: 'ParamEyeSmile',
+                     cheek: 'ParamCheek',
+                     browLY: 'ParamBrowLY', browRY: 'ParamBrowRY',
+                     browLAngle: 'ParamBrowLAngle', browRAngle: 'ParamBrowRAngle',
+                     browLForm: 'ParamBrowLForm', browRForm: 'ParamBrowRForm' };
 
   var physicsOn = true;
   var physicsGain = 1;                   // eased 0..1 by the toggle
@@ -78,10 +111,13 @@
     physicsBtn.classList.toggle('on', physicsOn);
   });
 
+  // Power-on state is Neutral, which has no button: clear any preset
+  // highlight baked into the markup.
+  exprBtns.forEach(function (b) { b.classList.remove('on'); });
   exprBtns.forEach(function (btn) {
     btn.addEventListener('click', function () {
       exprBtns.forEach(function (b) { b.classList.toggle('on', b === btn); });
-      expression = EXPRESSIONS[btn.getAttribute('data-expr')] || EXPRESSIONS.happy;
+      expression = EXPRESSIONS[btn.getAttribute('data-expr')] || EXPRESSIONS.neutral;
     });
   });
 
@@ -104,7 +140,7 @@
       return res.json();
     })
     .then(function (modelJson) {
-      var atlasFile = window.ATLAS_DATA_URL || (modelJson.atlas && modelJson.atlas.file) || 'atlas.png';
+      var atlasFile = (modelJson.atlas && modelJson.atlas.file) || 'atlas.png';
       return loadImage(atlasFile).then(function (atlasImage) {
         return { modelJson: modelJson, atlasImage: atlasImage };
       });
@@ -179,8 +215,11 @@
     }
     var eyeOpen = blink.open * expression.eyeCap;
 
-    // --- mouth form (expression), smoothed
-    mouthForm = damp(mouthForm, expression.mouthForm, 5, dt);
+    // --- expression channels, smoothed (Talk drives MouthOpenY only and
+    // leaves these alone, so it never fights the current MouthForm)
+    EXPR_CHANNELS.forEach(function (ch) {
+      exprCur[ch] = damp(exprCur[ch], expression[ch], 5, dt);
+    });
 
     // --- hair physics: pendulums fed by head velocity + gentle idle wind
     physicsGain = damp(physicsGain, physicsOn ? 1 : 0, 4, dt);
@@ -202,7 +241,14 @@
     model.setParam('ParamEyeBallX', clamp(angle.x * 0.8, -1, 1));
     model.setParam('ParamEyeBallY', clamp(angle.y * 0.6, -1, 1));
     model.setParam('ParamMouthOpenY', clamp(mouthOpen, 0, 1));
-    model.setParam('ParamMouthForm', clamp(mouthForm, -1, 1));
+    EXPR_CHANNELS.forEach(function (ch) {
+      var p = EXPR_PARAM[ch];
+      var lo = (p === 'ParamEyeSmile' || p === 'ParamCheek') ? 0 : -1;
+      model.setParam(p, clamp(exprCur[ch], lo, 1));
+    });
+    // Turn shading: ramp the far-side shade patches with the turn amount.
+    model.setParam('ParamTurnShadeR', Math.pow(Math.max(0, angle.x), 1.3));
+    model.setParam('ParamTurnShadeL', Math.pow(Math.max(0, -angle.x), 1.3));
     model.setParam('ParamBreath', (Math.sin(t * 1.25) + 1) / 2);
     model.setParam('ParamBodyAngleX', clamp(Math.sin(t * 0.5) * 0.15 + angle.x * 0.3, -1, 1));
     model.setParam('ParamHairFront', hairFront);

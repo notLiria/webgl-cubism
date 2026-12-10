@@ -70,9 +70,76 @@ for (bx0, by0, bx1, by1) in [(384, 260, 492, 342), (514, 260, 622, 342),
     band[by0:by1, bx0:bx1] = 0          # protect eyes + strands beside the face
 mask = np.maximum(mask, band)
 
+# Brows: the thin strokes above each eye are baked into the face texture, so
+# they could never move. Locate them here (darkness against a locally blurred
+# background, restricted to the stroke rows of each brow box) so they can be
+# (a) erased from the figure by the inpaint below -- the mask is the
+# thresholded stroke alpha, dilated 2px -- and (b) re-registered in section 2
+# as BrowL/BrowR sprite drawables carrying the standard Cubism brow params.
+# The strokes sit at y ~260-274 in both boxes (measured from the art); the
+# top rows of each box are fringe strand edges, faded out by the row window.
+BROW_BOXES = {'browL': (396, 250, 486, 282), 'browR': (512, 250, 602, 282)}
+def brow_alpha(box):
+    x0, y0, x1, y1 = box
+    crop = arr[y0:y1, x0:x1].astype(np.float32)
+    bg = cv2.GaussianBlur(crop, (0, 0), 5)
+    dark = np.clip((bg - crop).sum(axis=2) / 3.0, 0, None)
+    a = np.clip((dark - 20.0) / 65.0, 0, 1)
+    h, w = a.shape
+    row_w = np.clip((np.arange(h) - 4) / 6.0, 0, 1)
+    col_w = np.clip(np.minimum(np.arange(w), w - 1 - np.arange(w)) / 8.0, 0, 1)
+    a = a * row_w[:, None] * col_w[None, :]
+    return (a * 255).astype(np.uint8)
+for _name, _box in BROW_BOXES.items():
+    _a = brow_alpha(_box)
+    _m = cv2.dilate((_a > 70).astype(np.uint8) * 255, np.ones((3, 3), np.uint8))
+    _full = np.zeros((S, S), np.uint8)
+    _full[_box[1]:_box[3], _box[0]:_box[2]] = _m
+    mask = np.maximum(mask, _full)
+
 figure_bgr = cv2.inpaint(cv2.cvtColor(np.array(orig), cv2.COLOR_RGB2BGR),
                          mask, 5, cv2.INPAINT_TELEA)
 figure = Image.fromarray(cv2.cvtColor(figure_bgr, cv2.COLOR_BGR2RGB))
+
+# ----------------------------------------------------------------------------
+# 1b. Collar crop (taken from the PRE-strip figure) + synthesized neck strip
+# ----------------------------------------------------------------------------
+# The source bust has only ~25px of genuine neck: below the under-jaw shadow
+# (y ~462 at centre) the figure is already dress collar. The old Neck mesh
+# sampled that collar art, so any head/neck relative motion doubled the trim.
+# Fix: crop the collar art into the atlas margin FIRST (the Collar drawable
+# renders it from there), then paint a plausible neck strip into the figure
+# under the jaw for the rebuilt Neck mesh to sample.
+COLLAR_BOX = (410, 385, 590, 560)
+collar_crop = figure.crop(COLLAR_BOX)
+
+figa = np.array(figure).astype(np.float32)
+arrf = arr.astype(np.float32)
+SX0, SX1, SY0, SY1 = 448, 552, 430, 545
+# Genuine neck colour per column: median of the under-jaw rows (original art).
+base = np.median(arrf[446:465, SX0:SX1], axis=0)          # (w, 3)
+skin_light = skin_sample(0.5, cy=0.405) * 1.03            # lighter skin target
+# NOTE: keep the per-column median at full strength -- it carries the trim/V
+# detail that stays visible through the collar opening. (An earlier 65%-skin
+# rebalance smeared that zone into a blur; the pale trim-median core at the
+# strip's bottom is fully covered by the Collar drawable, extended to y 552.)
+strip = np.zeros((SY1 - SY0, SX1 - SX0, 3), np.float32)
+for j, y in enumerate(range(SY0, SY1)):
+    t = min(1.0, max(0.0, (y - 462) / (SY1 - 462)))       # 0 at 462 -> 1 at 545
+    col = base * (1 - 0.55 * t) + skin_light * (0.55 * t)
+    shadow = 1.0 - 0.16 * np.exp(-(y - 462) / 20.0) if y >= 462 else 1.0
+    strip[j] = col * shadow
+xs = np.linspace(-1, 1, SX1 - SX0)
+strip *= (1.0 - 0.10 * (xs ** 2))[None, :, None]          # cylindrical shading
+alpha = np.zeros((SY1 - SY0, SX1 - SX0), np.float32)
+for j, y in enumerate(range(SY0, SY1)):
+    alpha[j] = min(1.0, max(0.0, (y - 450) / 22.0))       # ramp in under jaw
+side = np.clip(np.minimum(np.arange(SX1 - SX0) / 10.0,
+                          (SX1 - SX0 - 1 - np.arange(SX1 - SX0)) / 10.0), 0, 1)
+alpha *= side[None, :]
+region = figa[SY0:SY1, SX0:SX1]
+figa[SY0:SY1, SX0:SX1] = region * (1 - alpha[:, :, None]) + strip * alpha[:, :, None]
+figure = Image.fromarray(np.clip(figa, 0, 255).astype(np.uint8))
 
 # ----------------------------------------------------------------------------
 # 2. Atlas + feature sprites (cut from ORIGINAL art)
@@ -173,6 +240,54 @@ def bangs_sprite():
     crop.putalpha(m.filter(ImageFilter.GaussianBlur(1.5)))
     return crop
 register('bangs', bangs_sprite(), (1020, 470), BANGS_BOX)
+
+# Collar: original collar/lacing art (cropped pre-strip in section 1b), kept
+# opaque and unfeathered -- the Collar mesh clips it to the collar polygon.
+place(collar_crop.convert('RGBA'), (1020, 770))
+SPRITES['collar'] = ((1020, 770), collar_crop.size, COLLAR_BOX)
+
+# Turn shading: one procedural soft radial shadow sprite (warm brown, peak
+# alpha 90/255), shared by ShadeFarL / ShadeFarR.
+def shade_sprite(size=160):
+    yy, xx = np.mgrid[0:size, 0:size]
+    r = np.sqrt((xx - size / 2) ** 2 + (yy - size / 2) ** 2) / (size / 2)
+    a = np.clip(1.0 - r, 0, 1) ** 1.6 * 90
+    out = np.zeros((size, size, 4), np.uint8)
+    out[:, :, 0] = 122; out[:, :, 1] = 88; out[:, :, 2] = 62
+    out[:, :, 3] = a.astype(np.uint8)
+    return Image.fromarray(out)
+place(shade_sprite(), (1220, 770))
+SPRITES['shade'] = ((1220, 770), (160, 160), (0, 0, 160, 160))
+
+# Brows: strokes extracted from the original art with the brow_alpha field
+# computed in section 1, registered at their EXACT original coordinates (the
+# sprite box IS the on-face box, so registration is by construction). No
+# erode/blur feather -- like the mouth line, these are thin strokes and any
+# erosion would dissolve them; the alpha is already soft from the darkness
+# ramp. The figure underneath has had the same strokes inpainted away, so at
+# zero brow params the composite reproduces the original face.
+def brow_sprite(box):
+    crop = orig.crop(box).convert('RGBA')
+    crop.putalpha(Image.fromarray(brow_alpha(box)))
+    return crop
+register('browL', brow_sprite(BROW_BOXES['browL']), (1020, 958),
+         BROW_BOXES['browL'], feather=None)
+register('browR', brow_sprite(BROW_BOXES['browR']), (1130, 958),
+         BROW_BOXES['browR'], feather=None)
+
+# Cheek blush: one procedural soft radial sprite (warm pink, peak alpha
+# 70/255), shared by CheekL / CheekR and driven by ParamCheek (opacityParam).
+def blush_sprite(size=(100, 60)):
+    w, h = size
+    yy, xx = np.mgrid[0:h, 0:w]
+    r = np.sqrt(((xx - w / 2) / (w / 2)) ** 2 + ((yy - h / 2) / (h / 2)) ** 2)
+    a = np.clip(1.0 - r, 0, 1) ** 1.7 * 70
+    out = np.zeros((h, w, 4), np.uint8)
+    out[:, :, 0] = 236; out[:, :, 1] = 138; out[:, :, 2] = 128
+    out[:, :, 3] = a.astype(np.uint8)
+    return Image.fromarray(out)
+place(blush_sprite(), (1240, 960))
+SPRITES['blush'] = ((1240, 960), (100, 60), (0, 0, 100, 60))
 
 atlas.save(os.path.join(HERE, 'atlas.png'))
 
@@ -324,10 +439,22 @@ def kf(positions, fn, keys):
 #   no background gap opens.
 HAIRBACK_POLY = [(292, 65), (708, 65), (728, 330), (722, 1000),
                  (282, 1000), (276, 330)]
-BODY_POLY = [(458, 363), (398, 424), (338, 470), (262, 512), (228, 556),
+# Body no longer carries the collar band: its top edge dips below the band
+# (428,518)->(500,532)->(572,518) and the split-out Collar drawable (same
+# BodyWarp chain, drawn later) covers the band, so Body and Collar move
+# together and the Neck can tuck between them.
+BODY_POLY = [(428, 518), (398, 424), (338, 470), (262, 512), (228, 556),
              (212, 748), (204, 1000), (806, 1000), (796, 748), (782, 556),
-             (748, 512), (664, 470), (602, 424), (542, 363)]
-NECK_POLY = [(460, 350), (542, 350), (550, 492), (452, 492)]
+             (748, 512), (664, 470), (602, 424), (572, 518), (500, 532)]
+# Collar band + silver trim + top lacing/first gem, traced over the art:
+# top edge follows the trim V ~10px above the trim line, bottom edge below
+# the first diamond. Samples the margin collar crop (uv = pos - box origin
+# + atlas offset), NOT the figure (whose band is now neck strip).
+COLLAR_POLY = [(428, 404), (500, 458), (572, 404), (584, 446), (576, 512),
+               (554, 552), (446, 552), (424, 512), (416, 446)]
+# Neck rebuilt: taller (samples the synthesized strip down to y=545),
+# slightly flared, dense art-fitted mesh; gradient keyforms make it bend.
+NECK_POLY = [(456, 346), (546, 346), (554, 545), (448, 545)]
 HEAD_POLY = [(500, 72), (560, 76), (640, 58), (705, 66), (752, 100),
              (768, 168), (862, 206), (768, 230), (750, 272), (706, 264),
              (700, 340), (694, 480), (676, 570), (664, 610), (636, 520),
@@ -361,7 +488,10 @@ def eye_angle_kf(positions, cx, side):
             return (0.0, 0.0)
         base = k * 8 - k * (x - 500) * 0.05
         if (k > 0) == (side == 'R'):       # this eye is the far one
-            s = (cx - x) * 0.45 + (-8.0 if side == 'R' else 8.0)
+            # 0.38 (was 0.45): the re-sculpted HeadWarp now does more of
+            # the far-side foreshortening; combined they land on the
+            # correction portrait's far/near eye width ratio (~0.51).
+            s = (cx - x) * 0.38 + (-8.0 if side == 'R' else 8.0)
         else:                              # near eye
             s = (x - cx) * 0.10 + (-3.0 if side == 'L' else 3.0)
         return (base + s * abs(k), 0.0)
@@ -392,9 +522,13 @@ def add_region_artfit(id_, order, chain, polygon, contour_step=8.0,
     return d
 
 def add_sprite(id_, order, sprite_name, extra_keyforms=None, opacity_param=None,
-               angle_kf_fn=None):
+               angle_kf_fn=None, grid=None):
     (axy, size, box) = SPRITES[sprite_name]
-    positions, uvs, indices = grid_mesh_sprite(box, axy, size)
+    if grid:
+        positions, uvs, indices = grid_mesh_sprite(box, axy, size,
+                                                   cols=grid[0], rows=grid[1])
+    else:
+        positions, uvs, indices = grid_mesh_sprite(box, axy, size)
     kfs = {"ParamAngleX": angle_kf_fn(positions) if angle_kf_fn
            else feature_angle_kf(positions)}
     if extra_keyforms:
@@ -407,8 +541,13 @@ def add_sprite(id_, order, sprite_name, extra_keyforms=None, opacity_param=None,
     drawables.append(d)
     return d
 
-# HairBack + Body (BodyWarp)
-add_region_artfit("HairBack", 5, ["BodyWarp"], HAIRBACK_POLY, pitch=26.0)
+# HairBack (HeadWarp + NeckRotation, like every other head drawable).
+# It used to ride BodyWarp alone: its upward overlap extension samples horn
+# texels, and on turns the head's horn band moved ~46px while HairBack's
+# moved ~12px, exposing a horn-textured island of back hair -- the
+# "detached horn shard". In the head chain the whole hair mass tracks the
+# head; Body (drawn after it) still covers its lower half.
+add_region_artfit("HairBack", 5, HEAD_CHAIN, HAIRBACK_POLY, pitch=26.0)
 def breath_fn(x, y, k):
     if k == 0:
         return (0.0, 0.0)
@@ -418,18 +557,71 @@ def breath_fn(x, y, k):
 add_region("Body", 10, ["BodyWarp"], (204, 360, 806, 1000), 46, BODY_POLY,
            keyform_fn=lambda pos: {"ParamBreath": kf(pos, breath_fn, (0, 1))})
 
-# Neck (NeckRotation only)
-add_region("Neck", 15, ["NeckRotation"], (452, 350, 550, 492), 22, NECK_POLY)
+# Collar (BodyWarp, order 17): art-fitted mesh over COLLAR_POLY sampling the
+# margin collar crop, drawn AFTER the Neck so the neck tucks behind it. It
+# carries Body's breath keyform so the split edge with Body stays registered.
+(axy, _csize, _cbox) = SPRITES['collar']
+cpos, cidx = artfit_mesh_region(COLLAR_POLY, contour_step=7.0, pitch=20.0)
+cuvs = [[round(p[0] - _cbox[0] + axy[0], 1), round(p[1] - _cbox[1] + axy[1], 1)]
+        for p in cpos]
+drawables.append({"id": "Collar", "drawOrder": 17, "parentDeformer": ["BodyWarp"],
+                  "positions": cpos, "uvs": cuvs, "indices": cidx, "opacity": 1,
+                  "keyforms": {"ParamBreath": kf(cpos, breath_fn, (0, 1))}})
+
+# Neck (order 12, after Body, before Collar/HeadBase): dense art-fitted mesh
+# over the synthesized neck strip, chain [NeckRotation] PLUS its own gradient
+# keyforms -- the Cubism bending setup. Top rows (down to the jaw line
+# y~470) follow ~90% of the head's jaw displacement; the factor tapers
+# linearly to 0 at the base (y=545), so the neck BENDS instead of stamping.
+# JAW_DX / JAW_DY are the HeadBase jaw-band displacements at AngleX/AngleY
+# = +1, measured from the engine (see verify notes); first-pass values are
+# calibrated after the first build.
+JAW_DX = 28.0
+JAW_DY = 5.7
+def neck_kfs(positions):
+    def taper(y):
+        return min(1.0, max(0.0, (545.0 - y) / (545.0 - 470.0)))
+    return {
+        "ParamAngleX": kf(positions, lambda x, y, k: (0.9 * JAW_DX * k * taper(y), 0.0), (-1, 0, 1)),
+        "ParamAngleY": kf(positions, lambda x, y, k: (0.0, 0.9 * JAW_DY * k * taper(y)), (-1, 0, 1)),
+    }
+add_region_artfit("Neck", 12, ["NeckRotation"], NECK_POLY, contour_step=7.0,
+                  pitch=16.0, keyform_fn=neck_kfs)
 
 # HeadBase (HeadWarp + NeckRotation) -- dense art-fitted mesh so the horn
 # spikes and hair silhouette survive combined AngleX+AngleZ tilts.
 add_region_artfit("HeadBase", 20, HEAD_CHAIN, HEAD_POLY, pitch=24.0)
 
-# Eyes / iris / lids / mouth
-add_sprite("EyeWhiteL", 22, 'eyeL',
-           angle_kf_fn=lambda pos: eye_angle_kf(pos, 438, 'L'))
-add_sprite("EyeWhiteR", 22, 'eyeR',
-           angle_kf_fn=lambda pos: eye_angle_kf(pos, 566, 'R'))
+# Eyes / iris / lids / mouth. The eye assembly (white / iris / lid) uses a
+# densified 8x6 grid (was 5x4) so the ParamEyeSmile arc bends smoothly.
+EYE_GRID = (7, 5)
+EYE_BOX = {'L': (394, 276, 482, 332), 'R': (522, 276, 610, 332)}
+def eyesmile_kfs(positions, side):
+    """ParamEyeSmile: arc the whole eye assembly into the happy crescent
+    traced from the character sheet's HAPPY face. ONE shared displacement
+    field per side (a function of position within the eye box, not of the
+    individual sprite box) is applied to white, iris and lid alike, so the
+    three stay registered while they bend: bottom rows rise up to 7.5px at
+    the centre, top rows rise 2.5px, corners stay put."""
+    ex0, ey0, ex1, ey1 = EYE_BOX[side]
+    def fn(x, y, k):
+        if k == 0:
+            return (0.0, 0.0)
+        fx = min(1.0, max(0.0, (x - ex0) / (ex1 - ex0)))
+        fy = min(1.0, max(0.0, (y - ey0) / (ey1 - ey0)))
+        arc = math.sin(math.pi * fx)
+        return (0.0, -k * arc * (2.5 * (1 - fy) + 7.5 * fy))
+    return {"ParamEyeSmile": kf(positions, fn, (0, 1))}
+for id_, spr, side, ecx in [("EyeWhiteL", 'eyeL', 'L', 438),
+                            ("EyeWhiteR", 'eyeR', 'R', 566)]:
+    (axy, size, box) = SPRITES[spr]
+    positions, uvs, indices = grid_mesh_sprite(box, axy, size,
+                                               cols=EYE_GRID[0], rows=EYE_GRID[1])
+    kfs = {"ParamAngleX": eye_angle_kf(positions, ecx, side)}
+    kfs.update(eyesmile_kfs(positions, side))
+    drawables.append({"id": id_, "drawOrder": 22, "parentDeformer": HEAD_CHAIN,
+                      "positions": positions, "uvs": uvs, "indices": indices,
+                      "opacity": 1, "keyforms": kfs})
 def eyeball_kfs(positions):
     return {
         "ParamEyeBallX": kf(positions, lambda x, y, k: (6.0 * k, 0.0), (-1, 0, 1)),
@@ -437,9 +629,11 @@ def eyeball_kfs(positions):
     }
 for id_, spr, side in [("IrisL", 'irisL', 'L'), ("IrisR", 'irisR', 'R')]:
     (axy, size, box) = SPRITES[spr]
-    positions, uvs, indices = grid_mesh_sprite(box, axy, size)
+    positions, uvs, indices = grid_mesh_sprite(box, axy, size,
+                                               cols=EYE_GRID[0], rows=EYE_GRID[1])
     kfs = {"ParamAngleX": eye_angle_kf(positions, (box[0] + box[2]) / 2, side)}
     kfs.update(eyeball_kfs(positions))
+    kfs.update(eyesmile_kfs(positions, side))
     drawables.append({"id": id_, "drawOrder": 23, "parentDeformer": HEAD_CHAIN,
                       "positions": positions, "uvs": uvs, "indices": indices,
                       "opacity": 1, "keyforms": kfs})
@@ -455,18 +649,21 @@ def lid_kfs(positions, param):
 for id_, spr, param, side in [("LidL", 'lidL', "ParamEyeLOpen", 'L'),
                               ("LidR", 'lidR', "ParamEyeROpen", 'R')]:
     (axy, size, box) = SPRITES[spr]
-    positions, uvs, indices = grid_mesh_sprite(box, axy, size)
+    positions, uvs, indices = grid_mesh_sprite(box, axy, size,
+                                               cols=EYE_GRID[0], rows=EYE_GRID[1])
     kfs = {"ParamAngleX": eye_angle_kf(positions, (box[0] + box[2]) / 2, side)}
     kfs.update(lid_kfs(positions, param))
+    kfs.update(eyesmile_kfs(positions, side))
     drawables.append({"id": id_, "drawOrder": 24, "parentDeformer": HEAD_CHAIN,
                       "positions": positions, "uvs": uvs, "indices": indices,
                       "opacity": 1, "keyforms": kfs})
 
 add_sprite("MouthInside", 25, 'mouthInside', opacity_param="ParamMouthOpenY")
 
-# Mouth with MouthOpenY + MouthForm keyforms
+# Mouth with MouthOpenY + MouthForm keyforms (7x4 grid so the form arc
+# bends smoothly instead of kinking at the old 5-wide grid's centre column)
 (axy, size, box) = SPRITES['mouth']
-mpos, muvs, midx = grid_mesh_sprite(box, axy, size)
+mpos, muvs, midx = grid_mesh_sprite(box, axy, size, cols=6, rows=3)
 mx0, my0, mx1, my1 = box
 def mouth_open_fn(x, y, k):
     if k == 0:
@@ -478,16 +675,129 @@ def mouth_open_fn(x, y, k):
     if cf == 1.0: dx = -3.0 * (0.4 + 0.6 * rf)
     return (dx, (rf ** 1.5) * 10.0 + (1.0 if rf == 0.0 else 0.0))
 def mouth_form_fn(x, y, k):
+    """Traced from the character sheet's expression faces (the old keyform
+    was +/-4px vertical, dx = 0 -- Happy moved the face by 2.4px total).
+    +1 (sheet HAPPY/AMUSED): corners lift ~13px AND spread ~8px outward,
+    centre dips ~2px, so the line becomes a real smile arc.
+    -1: corners drop ~6px and the whole line narrows ~15% toward its
+    centre -- the flat/focused read (the sheet's FOCUSED mouth) comes from
+    small negative values of this shape."""
+    if k == 0:
+        return (0.0, 0.0)
     cf = (x - mx0) / (mx1 - mx0)
-    cw = abs(cf * 2 - 1) ** 2          # 1 at corners, 0 at centre
+    cw = abs(cf * 2 - 1) ** 1.5         # 1 at corners, 0 at centre
     rf = (y - my0) / (my1 - my0)
-    return (0.0, -4.0 * k * cw * (0.35 + 0.65 * rf))
+    w_row = 0.30 + 0.70 * rf            # the line lives in the lower rows
+    if k > 0:
+        dx = (cf * 2 - 1) * 8.0 * cw * k
+        dy = (-13.0 * cw + 2.0 * (1 - cw)) * w_row * k
+        return (dx, dy)
+    dx = -(x - (mx0 + mx1) / 2.0) * 0.15 * (-k)
+    dy = 6.0 * cw * w_row * (-k)
+    return (dx, dy)
 mouth_kfs = {"ParamAngleX": feature_angle_kf(mpos),
              "ParamMouthOpenY": kf(mpos, mouth_open_fn, (0, 1)),
              "ParamMouthForm": kf(mpos, mouth_form_fn, (-1, 0, 1))}
 drawables.append({"id": "Mouth", "drawOrder": 26, "parentDeformer": HEAD_CHAIN,
                   "positions": mpos, "uvs": muvs, "indices": midx,
                   "opacity": 1, "keyforms": mouth_kfs})
+
+# Turn shading (order 27): soft warm shadow patches over the far cheek and
+# far horn base, placed from the correction portrait's shadow layout. Each
+# patch is a small grid sampling the shared radial-gradient shade sprite
+# (peak alpha 90/255, so even at opacityParam = 1 the shading stays subtle).
+# Opacity is driven entirely by ParamTurnShadeL/R (0 at rest).
+def add_shade(id_, patches, param):
+    (sxy, ssize, _sbox) = SPRITES['shade']
+    positions, uvs, indices = [], [], []
+    for (cx, cy, rx, ry) in patches:
+        cols, rows = 6, 6
+        base_i = len(positions)
+        for j in range(rows + 1):
+            for i in range(cols + 1):
+                fx, fy = i / cols, j / rows
+                positions.append([round(cx + (fx * 2 - 1) * rx, 1),
+                                  round(cy + (fy * 2 - 1) * ry, 1)])
+                uvs.append([round(sxy[0] + ssize[0] * fx, 1),
+                            round(sxy[1] + ssize[1] * fy, 1)])
+        for j in range(rows):
+            for i in range(cols):
+                a = base_i + j * (cols + 1) + i; b = a + 1; c = a + cols + 1; d = c + 1
+                indices += [a, b, d, a, d, c]
+    drawables.append({"id": id_, "drawOrder": 27, "parentDeformer": HEAD_CHAIN,
+                      "positions": positions, "uvs": uvs, "indices": indices,
+                      "opacity": 1, "opacityParam": param})
+add_shade("ShadeFarR", [(640, 360, 48, 85), (668, 168, 95, 62)], "ParamTurnShadeR")
+add_shade("ShadeFarL", [(360, 360, 48, 85), (332, 168, 95, 62)], "ParamTurnShadeL")
+
+# Brows (order 28: above HeadBase/eyes/shading, below Bangs -- the fringe
+# still falls in front of them, as in the source art). Standard Cubism brow
+# parameter set, per side: Y (raise/lower), Angle (slant), Form (furrow /
+# inner-lift). All offsets are per-vertex; at all-zero brow params the
+# drawables sit at the strokes' original coordinates with zero offsets, so
+# the rest face is unchanged.
+def brow_kfs(positions, box, side):
+    x0, y0, x1, y1 = box
+    cx = (x0 + x1) / 2.0; hw = max(1.0, (x1 - x0) / 2.0)
+    sgn = 1.0 if side == 'L' else -1.0    # +x direction toward the face centre
+    def y_fn(x, y, k):
+        if k == 0:
+            return (0.0, 0.0)
+        fx = (x - x0) / (x1 - x0)
+        g = 0.85 + 0.15 * math.sin(math.pi * fx)   # slight gradient across the brow
+        return (0.0, -(9.0 if k > 0 else 7.0) * k * g)
+    def ang_fn(x, y, k):
+        if k == 0:
+            return (0.0, 0.0)
+        # rotation about the brow centre: at +1 the inner end drops ~5px
+        # and the outer end rises ~5px (focus/anger slant), mirrored per side
+        return (0.0, sgn * ((x - cx) / hw) * 5.0 * k)
+    def form_fn(x, y, k):
+        if k == 0:
+            return (0.0, 0.0)
+        fx = (x - x0) / (x1 - x0)
+        w = fx if side == 'L' else (1.0 - fx)      # 1 at the inner end
+        if k < 0:   # furrow: inner end pulls down and toward the centre
+            return (sgn * 5.0 * w * (-k), 4.0 * w * (-k))
+        # +1: inner end lifts (surprise / sad)
+        return (-sgn * 2.0 * w * k, -5.0 * w * k)
+    p = side
+    return {f"ParamBrow{p}Y": kf(positions, y_fn, (-1, 0, 1)),
+            f"ParamBrow{p}Angle": kf(positions, ang_fn, (-1, 0, 1)),
+            f"ParamBrow{p}Form": kf(positions, form_fn, (-1, 0, 1))}
+for id_, spr, side in [("BrowL", 'browL', 'L'), ("BrowR", 'browR', 'R')]:
+    (axy, size, box) = SPRITES[spr]
+    positions, uvs, indices = grid_mesh_sprite(box, axy, size, cols=8, rows=3)
+    kfs = {"ParamAngleX": feature_angle_kf(positions)}
+    kfs.update(brow_kfs(positions, box, side))
+    drawables.append({"id": id_, "drawOrder": 28, "parentDeformer": HEAD_CHAIN,
+                      "positions": positions, "uvs": uvs, "indices": indices,
+                      "opacity": 1, "keyforms": kfs})
+
+# Cheeks (order 21: on the skin, above HeadBase, below the eye assembly).
+# Ellipse patches sampling the shared blush sprite; visibility is entirely
+# ParamCheek (opacityParam), and they ride the feature plane on turns.
+def add_cheek(id_, cx, cy, rx, ry):
+    (bxy, bsize, _bbox) = SPRITES['blush']
+    positions, uvs, indices = [], [], []
+    cols, rows = 6, 6
+    for j in range(rows + 1):
+        for i in range(cols + 1):
+            fx, fy = i / cols, j / rows
+            positions.append([round(cx + (fx * 2 - 1) * rx, 1),
+                              round(cy + (fy * 2 - 1) * ry, 1)])
+            uvs.append([round(bxy[0] + bsize[0] * fx, 1),
+                        round(bxy[1] + bsize[1] * fy, 1)])
+    for j in range(rows):
+        for i in range(cols):
+            a = j * (cols + 1) + i; b = a + 1; c = a + cols + 1; d = c + 1
+            indices += [a, b, d, a, d, c]
+    drawables.append({"id": id_, "drawOrder": 21, "parentDeformer": HEAD_CHAIN,
+                      "positions": positions, "uvs": uvs, "indices": indices,
+                      "opacity": 1, "opacityParam": "ParamCheek",
+                      "keyforms": {"ParamAngleX": feature_angle_kf(positions)}})
+add_cheek("CheekL", 406, 358, 46, 25)
+add_cheek("CheekR", 594, 358, 46, 25)
 
 # Bangs with ParamHairFront swing
 (axy, size, box) = SPRITES['bangs']
@@ -522,19 +832,32 @@ def warp_rest(x0, y0, x1, y1, cols, rows):
             for j in range(rows + 1) for i in range(cols + 1)]
 
 head_rest = warp_rest(90, 40, 910, 540, 6, 6)
+def _turn_profile(x, y):
+    """HeadWarp AngleX displacement at key +1, sculpted against the approved
+    turn-correction portrait (face angled ~40 deg to frame-right).
+
+    The old profile compressed the NEAR half 25% and stretched the far half
+    8% -- backwards vs the portrait, where the near side stays wide (the
+    near eye ended at 0.79x width while the art implies ~1.0x) and the far
+    side foreshortens. New profile: uniform +14 shift, near half compresses
+    only 6%, far half compresses 12% (the eye keyforms add the rest of the
+    far-eye squash, landing the far/near eye width ratio on the art's
+    ~0.51). The far horn now tucks IN (-29px at the spike) instead of
+    sweeping outward. A jaw-band term adds up to +22px toward the turn
+    side at the grid's bottom rows: in the portrait the chin/feature
+    cluster migrates toward the far cheek, which a uniform shift cannot
+    express (the chin previously lagged the eye midpoint by ~33px vs art).
+    """
+    dx = 14.0 + (0.06 * (500 - x) if x < 500 else -0.12 * (x - 500))
+    t = min(1.0, max(0.0, (y - 360) / 180.0))
+    dx += 22.0 * (t * t * (3 - 2 * t))
+    return dx
 def head_angle_x(x, y, k):
-    # Gentler turn than the original 4x4 rig: +14px shift (was +18), far-side
-    # compression 25% (was 35%), near-side stretch 8% (was 10%). The denser
-    # 6x6-cell grid also distributes the deformation over more control points.
     if k == 0:
         return (0.0, 0.0)
     if k > 0:
-        dx = 14 + (0.08 * (x - 500) if x >= 500 else -0.25 * (x - 500))
-    else:
-        # mirror of +1 about x=500
-        mx = 1000 - x
-        dx = -(14 + (0.08 * (mx - 500) if mx >= 500 else -0.25 * (mx - 500)))
-    return (dx * abs(k), 0.0)
+        return (_turn_profile(x, y) * k, 0.0)
+    return (-_turn_profile(1000 - x, y) * abs(k), 0.0)
 def head_angle_y(x, y, k):
     if k == 0:
         return (0.0, 0.0)
@@ -587,12 +910,98 @@ parameters = [
     {"id": "ParamHairFront", "min": -1, "max": 1, "default": 0},
     {"id": "ParamHairSideL", "min": -1, "max": 1, "default": 0},
     {"id": "ParamHairSideR", "min": -1, "max": 1, "default": 0},
+    {"id": "ParamTurnShadeL", "min": 0, "max": 1, "default": 0},
+    {"id": "ParamTurnShadeR", "min": 0, "max": 1, "default": 0},
+    {"id": "ParamBrowLY", "min": -1, "max": 1, "default": 0},
+    {"id": "ParamBrowRY", "min": -1, "max": 1, "default": 0},
+    {"id": "ParamBrowLAngle", "min": -1, "max": 1, "default": 0},
+    {"id": "ParamBrowRAngle", "min": -1, "max": 1, "default": 0},
+    {"id": "ParamBrowLForm", "min": -1, "max": 1, "default": 0},
+    {"id": "ParamBrowRForm", "min": -1, "max": 1, "default": 0},
+    {"id": "ParamEyeSmile", "min": 0, "max": 1, "default": 0},
+    {"id": "ParamCheek", "min": 0, "max": 1, "default": 0},
 ]
 
 model = {"atlas": {"file": "atlas.png", "width": ATLAS_W, "height": ATLAS_H},
          "parameters": parameters,
          "deformers": [head_warp, neck_rot, body_warp],
          "drawables": drawables}
+
+# ----------------------------------------------------------------------------
+# 5b. Structural validation + deformer-chain lint
+# ----------------------------------------------------------------------------
+param_ids = {p["id"] for p in parameters}
+def _validate():
+    errs = []
+    for d in drawables:
+        n = len(d["positions"])
+        if len(d["uvs"]) != n:
+            errs.append(f'{d["id"]}: uv count != vert count')
+        if any(i < 0 or i >= n for i in d["indices"]):
+            errs.append(f'{d["id"]}: index out of range')
+        for pid, keys in d.get("keyforms", {}).items():
+            if pid not in param_ids:
+                errs.append(f'{d["id"]}: keyform for unknown param {pid}')
+            for kv, offs in keys.items():
+                if len(offs) != n:
+                    errs.append(f'{d["id"]}: keyform {pid}@{kv} has {len(offs)} offsets, want {n}')
+        if d.get("opacityParam") and d["opacityParam"] not in param_ids:
+            errs.append(f'{d["id"]}: opacityParam {d["opacityParam"]} unknown')
+    for dfn in model["deformers"]:
+        if dfn["type"] == "warp":
+            npts = (dfn["grid"][0] + 1) * (dfn["grid"][1] + 1)
+            if len(dfn["rest"]) != npts:
+                errs.append(f'{dfn["id"]}: rest has {len(dfn["rest"])} points, want {npts}')
+            for pid, keys in dfn.get("keyforms", {}).items():
+                for kv, offs in keys.items():
+                    if len(offs) != npts:
+                        errs.append(f'{dfn["id"]}: keyform {pid}@{kv} length mismatch')
+    return errs
+errs = _validate()
+print("== structural validation ==")
+print("  OK: all keyform lengths, indices, params consistent" if not errs
+      else "  ERRORS:\n" + "\n".join("    " + e for e in errs))
+assert not errs
+
+def _bbox(d):
+    xs = [p[0] for p in d["positions"]]; ys = [p[1] for p in d["positions"]]
+    return min(xs), min(ys), max(xs), max(ys)
+def _chain(d):
+    c = d["parentDeformer"]
+    return list(c) if isinstance(c, list) else [c]
+print("== deformer chain lint ==")
+for d in drawables:
+    print(f"  {d['id']:12s} order={d['drawOrder']:3d} chain={_chain(d)}")
+HEAD_REGION = (200, 0, 800, 560)   # x0, y0, x1, y1
+_deformers_by_id = {dfn["id"]: dfn for dfn in model["deformers"]}
+for d in drawables:
+    x0, y0, x1, y1 = _bbox(d)
+    if x0 < HEAD_REGION[2] and x1 > HEAD_REGION[0] and y0 < HEAD_REGION[3] and y1 > HEAD_REGION[1]:
+        if "HeadWarp" not in _chain(d):
+            kf = d.get("keyforms", {})
+            warp_follow = any("ParamAngleX" in _deformers_by_id[c].get("keyforms", {})
+                              for c in _chain(d) if c in _deformers_by_id
+                              and _deformers_by_id[c]["type"] == "warp")
+            if "ParamAngleX" in kf and "ParamAngleY" in kf:
+                print(f"  NOTE {d['id']}: head-region drawable without HeadWarp, "
+                      f"compensated by its own ParamAngleX/ParamAngleY keyforms (by design)")
+            elif warp_follow:
+                print(f"  NOTE {d['id']}: torso drawable reaching into the head-region box; "
+                      f"its warp carries a ParamAngleX follow keyform (by design)")
+            else:
+                print(f"  !! WARN {d['id']}: head-region drawable lacks HeadWarp "
+                      f"and has no compensating AngleX/AngleY keyforms")
+for i, a in enumerate(drawables):
+    for b in drawables[i + 1:]:
+        ax0, ay0, ax1, ay1 = _bbox(a); bx0, by0, bx1, by1 = _bbox(b)
+        ox = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+        oy = max(0.0, min(ay1, by1) - max(ay0, by0))
+        inter = ox * oy
+        smaller = min((ax1 - ax0) * (ay1 - ay0), (bx1 - bx0) * (by1 - by0))
+        if smaller > 0 and inter / smaller > 0.30 and _chain(a) != _chain(b):
+            print(f"  .. chain-boundary pair: {a['id']} {_chain(a)} vs {b['id']} {_chain(b)} "
+                  f"(bbox overlap {100 * inter / smaller:.0f}% of smaller)")
+
 with open(os.path.join(HERE, 'model.json'), 'w') as f:
     json.dump(model, f)
 
