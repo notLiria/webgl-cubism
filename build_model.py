@@ -12,8 +12,9 @@ from PIL import Image, ImageDraw, ImageFilter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = '/home/hatch/workspace/imagine_media/media-generation-leah-live2d-bust-source-0-0e27c65b-acd6-4a38-8793-aed584c46259.webp'
+PORTRAIT = '/home/hatch/workspace/leah-live2d/corrections/media-generation-leah-turn-correction-right-0-ca6f85e0-adae-4a1a-b8f6-05a95c191409.webp'
 S = 1000
-ATLAS_W, ATLAS_H = 1600, 1200
+ATLAS_W, ATLAS_H = 2048, 1920
 
 orig = Image.open(SRC).convert('RGB').resize((S, S))
 arr = np.array(orig)
@@ -288,6 +289,127 @@ def blush_sprite(size=(100, 60)):
     return Image.fromarray(out)
 place(blush_sprite(), (1240, 960))
 SPRITES['blush'] = ((1240, 960), (100, 60), (0, 0, 100, 60))
+
+# ----------------------------------------------------------------------------
+# 2b. Turn-art patches (deep-turn crossfade to the drawn 3/4 portrait)
+# ----------------------------------------------------------------------------
+# At |AngleX| > ~0.55 the warped frontal rig can no longer fake a turned
+# head (silhouette/occlusions don't exist in the frontal texture), so the
+# page crossfades in a patch cut from the approved 3/4 correction portrait:
+# horns + hair + face down to just below the jaw. The patch alpha is keyed
+# from the portrait's flat near-white background (warm-chroma key: the bg
+# is cool/flat, figure pixels are warm or dark), clipped to a loose head
+# polygon with a 20px distance feather, plus a 45px fade along the bottom
+# edge so the rig's neck/collar take over below the jaw.
+TURN_CROP = (250, 35, 1135, 690)              # portrait px: x0, y0, x1, y1
+TURN_BG = np.array([239.3, 243.3, 246.3])     # measured corner mean/std<1
+# Portrait landmarks (px, measured by HSV segmentation of the irises and
+# the jaw silhouette): near iris (purple), far iris (red), chin point.
+PT_PURPLE = (801.1, 387.3); PT_RED = (930.5, 393.0); PT_CHIN = (820.0, 620.0)
+PT_PURPLE_BBOX = (783, 368, 821, 409); PT_RED_BBOX = (918, 377, 949, 407)
+# Rig landmarks at full/half turn, dumped from the REAL engine (_work):
+# IrisL = purple (near at +X), IrisR = red, Chin = HeadBase jaw centroid.
+RIG_TURN = {1.0:  [(462.88, 296.00), (568.79, 296.00), (528.14, 480.90)],
+            0.55: [(451.35, 296.00), (566.98, 296.00), (515.00, 480.90)],
+            -0.55: [(431.60, 296.00), (554.01, 296.00), (482.99, 480.90)],
+            -1.0: [(427.37, 296.00), (545.05, 296.00), (469.94, 480.90)]}
+# At full turn the landmark set translates by (0, +/-9.1) for AngleY +/-1
+# (measured) -- the patches carry that as a uniform ParamAngleY keyform.
+TURN_Y_DY = 9.1
+
+def _fit_similarity(src, dst, weights=(2, 2, 1)):
+    """Weighted least-squares scale+translation (no rotation)."""
+    src = np.array(src, float); dst = np.array(dst, float)
+    w = np.array(weights, float); sw = w.sum()
+    cs = (src * w[:, None]).sum(axis=0) / sw
+    cd = (dst * w[:, None]).sum(axis=0) / sw
+    ds, dd = src - cs, dst - cd
+    s = (w[:, None] * ds * dd).sum() / (w[:, None] * ds * ds).sum()
+    return s, cd - s * cs
+
+def _turn_patch_rgba():
+    pimg = np.array(Image.open(PORTRAIT).convert('RGB')).astype(np.float32)
+    x0, y0, x1, y1 = TURN_CROP
+    crop = pimg[y0:y1, x0:x1]
+    chh, cww = crop.shape[:2]
+    maxdiff = np.abs(crop - TURN_BG).max(axis=2)
+    warm = (crop[:, :, 0] - crop[:, :, 2]) - (TURN_BG[0] - TURN_BG[2])
+    keyval = maxdiff + 2.0 * np.clip(warm, 0, None)
+    alpha = np.clip((keyval - 9.0) / 30.0, 0, 1)
+    poly = [(255, 320), (330, 95), (560, 45), (900, 50), (1090, 150),
+            (1120, 300), (1030, 430), (985, 690), (520, 690), (455, 470),
+            (430, 360)]
+    pmask = np.zeros((chh, cww), np.uint8)
+    cv2.fillPoly(pmask, [np.array([(px - x0, py - y0) for (px, py) in poly],
+                                  np.int32)], 1)
+    dist = cv2.distanceTransform(pmask, cv2.DIST_L2, 5)
+    alpha = alpha * np.clip(dist / 20.0, 0, 1)
+    yy = np.arange(chh)[:, None]
+    alpha = alpha * np.clip((chh - yy) / 45.0, 0, 1)      # bottom fade
+    alpha = cv2.GaussianBlur(alpha, (0, 0), 1.0)
+    return np.dstack([crop, alpha * 255]).astype(np.uint8)
+
+def _turn_patch_left(patchR):
+    """Mirror the right patch and swap the iris colours: after mirroring,
+    the near iris (frame-right, larger) is purple but must be RED (for a
+    left turn the near eye is her left), the far iris red but must be
+    PURPLE. HSV hue rotation (+/-39 in OpenCV 0..179 hue) restricted to
+    saturated pixels inside each iris ellipse; highlights (low S) and
+    lashes/skin are untouched."""
+    x0, y0, x1, y1 = TURN_CROP
+    cww = x1 - x0; chh = y1 - y0
+    out = patchR[:, ::-1].copy()
+    hsv = cv2.cvtColor(out[:, :, :3], cv2.COLOR_RGB2HSV).astype(int)
+    def swap(bbox, hue_test, shift):
+        bx0, by0, bx1, by1 = bbox
+        cxp, cyp = (bx0 + bx1) / 2.0, (by0 + by1) / 2.0
+        mx = x0 + (cww - 1 - (cxp - x0)) - x0     # mirrored centre, crop px
+        my = cyp - y0
+        rx, ry = (bx1 - bx0) / 2.0 + 3, (by1 - by0) / 2.0 + 3
+        yy2, xx2 = np.mgrid[0:chh, 0:cww]
+        ell = (((xx2 - mx) / rx) ** 2 + ((yy2 - my) / ry) ** 2) <= 1.0
+        Hh, Ss, Vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        sel = ell & hue_test(Hh) & (Ss >= 85) & (Vv >= 35)
+        sel_f = cv2.GaussianBlur(sel.astype(np.float32), (0, 0), 1.2)
+        full = sel_f >= 0.98
+        part = (sel_f > 0.02) & ~full
+        hsv[:, :, 0] = np.where(full, (hsv[:, :, 0] + shift) % 180, hsv[:, :, 0])
+        hsv[:, :, 0] = np.where(part, (hsv[:, :, 0]
+                                       + np.round(shift * sel_f).astype(int)) % 180,
+                                hsv[:, :, 0])
+    swap(PT_PURPLE_BBOX, lambda Hh: (Hh >= 122) & (Hh <= 162), +39)  # purple->red
+    swap(PT_RED_BBOX, lambda Hh: (Hh <= 14) | (Hh >= 166), -39)     # red->purple
+    out[:, :, :3] = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2RGB)
+    return out
+
+_turnR = _turn_patch_rgba()
+_turnL = _turn_patch_left(_turnR)
+place(Image.fromarray(_turnR), (20, 1240))
+place(Image.fromarray(_turnL), (940, 1240))
+SPRITES['turnR'] = ((20, 1240), _turnR.shape[1::-1], TURN_CROP)
+SPRITES['turnL'] = ((940, 1240), _turnL.shape[1::-1], TURN_CROP)
+
+# Similarity transforms: portrait landmarks -> rig landmarks at |X| = 1
+# (rest placement) and |X| = 0.55 (blend-zone entry placement). The left
+# side fits the MIRRORED portrait landmarks (same crop frame, x flipped)
+# onto the rig's -X landmarks with near/far swapped (near = IrisR there).
+def _mirror_x(px):
+    x0, y0, x1, y1 = TURN_CROP
+    return x0 + ((x1 - x0) - 1 - (px - x0))
+_PT3 = [PT_PURPLE, PT_RED, PT_CHIN]
+_PT3_L = [(_mirror_x(PT_PURPLE[0]), PT_PURPLE[1]),
+          (_mirror_x(PT_RED[0]), PT_RED[1]),
+          (_mirror_x(PT_CHIN[0]), PT_CHIN[1])]
+TURN_T = {
+    'R1': _fit_similarity(_PT3, RIG_TURN[1.0]),
+    'R055': _fit_similarity(_PT3, RIG_TURN[0.55]),
+    'L1': _fit_similarity(_PT3_L, [RIG_TURN[-1.0][1], RIG_TURN[-1.0][0],
+                                   RIG_TURN[-1.0][2]]),
+    'L055': _fit_similarity(_PT3_L, [RIG_TURN[-0.55][1], RIG_TURN[-0.55][0],
+                                     RIG_TURN[-0.55][2]]),
+}
+for _k, (_s, _t) in TURN_T.items():
+    print(f"turn fit {_k}: scale={_s:.4f} t=({_t[0]:.1f}, {_t[1]:.1f})")
 
 atlas.save(os.path.join(HERE, 'atlas.png'))
 
@@ -822,6 +944,49 @@ add_region_artfit("SideHairL", 35, HEAD_CHAIN, SIDEHAIR_L_POLY, pitch=20.0,
 add_region_artfit("SideHairR", 36, HEAD_CHAIN, SIDEHAIR_R_POLY, pitch=20.0,
                   keyform_fn=lambda pos: sidehair_kfs(pos, "ParamHairSideR", +1))
 
+# Turn-art patches (order 40: above Bangs/SideHair -- the patch depicts the
+# whole turned head, hair included). Grid meshes over the placement rect;
+# REST positions are the full-turn placement (similarity fit T1), UVs map
+# each vertex back through the inverse fit into the atlas sprite. Chain is
+# [NeckRotation] only (head tilts still apply rigidly; the patch must NOT
+# be HeadWarped -- it is already a drawn turn). The ParamAngleX keyform
+# parks the patch at the |X| = 0.55 placement (offset = T055(p) - T1(p)
+# per vertex, identical at keys 0 and +/-0.55) so through the blend zone
+# it tracks the head's average position and lands exactly on the fit at
+# |X| = 1 (zero offset). Visibility is entirely ParamTurnArtL/R
+# (opacityParam), driven by main.js's smoothstep ramps. The ParamAngleY
+# keyform is the measured uniform nod translation at full turn.
+def add_turn_art(id_, sprite_name, t1_key, t055_key, key_sign, opacity_param):
+    (axy, _size, _crop) = SPRITES[sprite_name]
+    x0, y0, x1, y1 = TURN_CROP
+    s1, t1 = TURN_T[t1_key]; s55, t55 = TURN_T[t055_key]
+    cols, rows = 12, 10
+    positions, uvs, indices, off0 = [], [], [], []
+    for j in range(rows + 1):
+        for i in range(cols + 1):
+            px = x0 + (x1 - x0) * i / cols
+            py = y0 + (y1 - y0) * j / rows
+            rx, ry = s1 * px + t1[0], s1 * py + t1[1]
+            positions.append([round(rx, 1), round(ry, 1)])
+            uvs.append([round(axy[0] + (px - x0), 1), round(axy[1] + (py - y0), 1)])
+            off0.append([round((s55 - s1) * px + (t55[0] - t1[0]), 1),
+                         round((s55 - s1) * py + (t55[1] - t1[1]), 1)])
+    for j in range(rows):
+        for i in range(cols):
+            a = j * (cols + 1) + i; b = a + 1; c = a + cols + 1; d = c + 1
+            indices += [a, b, d, a, d, c]
+    n = len(positions)
+    kfs = {"ParamAngleX": {str(0.55 * key_sign): off0,
+                           str(1.0 * key_sign): zeros(positions),
+                           "0": off0},
+           "ParamAngleY": kf(positions, lambda x, y, k: (0.0, TURN_Y_DY * k), (-1, 0, 1))}
+    drawables.append({"id": id_, "drawOrder": 40, "parentDeformer": ["NeckRotation"],
+                      "positions": positions, "uvs": uvs, "indices": indices,
+                      "opacity": 1, "opacityParam": opacity_param, "keyforms": kfs})
+    return n
+add_turn_art("TurnArtR", 'turnR', 'R1', 'R055', +1, "ParamTurnArtR")
+add_turn_art("TurnArtL", 'turnL', 'L1', 'L055', -1, "ParamTurnArtL")
+
 drawables.sort(key=lambda d: d["drawOrder"])
 
 # ----------------------------------------------------------------------------
@@ -920,6 +1085,8 @@ parameters = [
     {"id": "ParamBrowRForm", "min": -1, "max": 1, "default": 0},
     {"id": "ParamEyeSmile", "min": 0, "max": 1, "default": 0},
     {"id": "ParamCheek", "min": 0, "max": 1, "default": 0},
+    {"id": "ParamTurnArtL", "min": 0, "max": 1, "default": 0},
+    {"id": "ParamTurnArtR", "min": 0, "max": 1, "default": 0},
 ]
 
 model = {"atlas": {"file": "atlas.png", "width": ATLAS_W, "height": ATLAS_H},
